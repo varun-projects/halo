@@ -23,7 +23,7 @@ schema: 1
 #   optimization    opt-<model>   make Halo train that model faster or with less memory
 #   post-training   ft-<model>    post-train that model with Halo so it gets better at something useful
 # The models: gpt-oss, gemma, mistral, inkling, nemotron, hf, meta.
-track: ""
+track: "opt-mistral"
 
 # Best-use tracks this project also enters, one per partner platform you used:
 #   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
@@ -31,15 +31,15 @@ track: ""
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "Offline GRPO scores a padded batch in one forward while its width stays under the llama-4 scale start"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: "Offline GRPO scored every row of a left-padded batch in its own forward on families whose attention reads positions through the llama-4 query scale (Mistral Small 4, Ministral 3), because left padding shifts each row's positions. Below original_max_position_embeddings that scale is exactly 1 at every position, so padding cannot change a row's logits there. uses_dense_rows (halo/trainers/grpo/logprob_scoring.py) now takes the padded width, and the offline trainer opts in through _scores_rows_under_scale_start, so a batch whose width is at or under the scale start (8192 for Mistral Small 4) runs as one forward instead of one per row. Wider batches, FA4, families that read a row index (DeepSeek-V4) and the online and environmental trainers keep the per-row path."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
 # and the submitted commit is your submission.
-base_commit: "d18283633f241412d888c2d9a3c3858698be38bd"
+base_commit: "b9da225f323f6deb8153d9db6b7fc401abca8b73"
 
 # ------------------------------------------------------------------------------------------------------------
 # 2. How we run it                                                                              (every track)
@@ -58,7 +58,7 @@ run:
   command: ""       # ONE command that reproduces your result
   config: ""        # path of the configuration it uses, if any
   gpus: 1           # GPUs it needs, 1 to 8, on one node
-  hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
+  hardware: "H200"  # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
   minutes: null     # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
@@ -90,7 +90,7 @@ optimization:
   # A reference row gives it (README, "Measuring an optimization").
   # You are compared with submissions of the same category. Mistral Small 4 and Nemotron have no online RL in Halo
   # yet: for them async-rl means offline RL (offline GRPO) and weight-sync means weight loading only.
-  category: ""
+  category: "async-rl"
   # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
   # explain why in `dataset_reason`.
   dataset: ""
@@ -157,10 +157,11 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
 artifacts: []       # paths with logs, traces or profiles
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+agents:             # coding agents used: - {name: "Claude Code", model: "..."}
+  - {name: "Kiro", model: "Auto (selected by Kiro per request)"}
+notes: "Correctness only, no speed measurement. On Modal H200 in public.ecr.aws/whitecircle/halo:hopper-1.3.1: the touched CPU test files passed (169 passed, 4 skipped), and the 2-GPU tests/gpu run passed for --family mistral4 --gc reentrant and --family deepseek_v4 --gc off."
+limitations: "No speedup was measured: result is empty. Measuring it needs the mistral-small-4-offline-grpo-ep8 row on 8 GPUs with the 119B bf16 conversion. Helps Hopper only: on Blackwell the auto-selected flash_attention_4 keeps the per-row path. Batches wider than the scale start (8192 for Mistral Small 4) keep the per-row path. The one-forward path is tested on CPU only: the 2-GPU Mistral 4 test uses a scale start of 32 with 64-token rows, so it runs the per-row path."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
-extra: {}           # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
+extra: {model: "mistralai/Mistral-Small-4-119B-2603", reference_row: "mistral-small-4-offline-grpo-ep8"}  # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
