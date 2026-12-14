@@ -103,6 +103,10 @@ class OfflineGRPOTrainer(
 
     _tag_names = ["trl", "offline-grpo"]
 
+    # Its rows are a left-padded prompt joined to a right-padded completion, which a position-scaled tower scores as
+    # each row alone while the padded width stays under the scale's start.
+    _scores_rows_under_scale_start = True
+
     # Single-forward objective whose denominators come from batch metadata alone; the KL reference
     # is scored by the shared reference sweep before training.
     PP_REFUSAL = None

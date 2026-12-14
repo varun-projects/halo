@@ -28,7 +28,7 @@ from halo.models.forward_capture import capturing_forward_outputs
 from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.module_tree import embedding_module, find_module_path, hidden_state_backbone
 from halo.models.introspection.unwrapping import base_transformers_model
-from halo.models.moe.family_specs import attention_reads_row_positions
+from halo.models.moe.family_specs import attention_reads_row_index, llama_4_query_scale_start
 from halo.models.segment_markers import segment_markers_for
 from halo.runtime.consensus import rank_consensus
 from halo.runtime.ranks import is_global_main_process
@@ -149,17 +149,24 @@ def _vision_inputs_for_rows(
     }
 
 
-def uses_dense_rows(config, attn_implementation: str | None, batch_size: int) -> bool:
+def uses_dense_rows(config, attn_implementation: str | None, batch_size: int, *, row_width: int | None = None) -> bool:
     """Whether the chunked path forwards each row alone. Mandatory under FA4 (exact RoPE positions and rank-uniform
-    collective counts) and where attention reads row indices (:func:`attention_reads_row_positions`); at
-    ``batch_size == 1`` a padded row otherwise costs its rank's widest prompt+completion in every layer."""
-    return attn_implementation == "flash_attention_4" or batch_size == 1 or attention_reads_row_positions(config)
+    collective counts) and where attention reads row indices (:func:`attention_reads_row_index`); at
+    ``batch_size == 1`` a padded row otherwise costs its rank's widest prompt+completion in every layer.
+
+    A tower that only scales queries by position (the llama-4 scale) moves nothing under a left pad while every
+    position of the padded batch stays at or under the scale's start, where the scale is 1: ``row_width``, the
+    batch's padded width, says so. Without it such a tower forwards each row alone."""
+    if attn_implementation == "flash_attention_4" or batch_size == 1 or attention_reads_row_index(config):
+        return True
+    start = llama_4_query_scale_start(config)
+    return start is not None and (row_width is None or row_width > start)
 
 
-def rows_forward_densely(model, batch_size: int) -> bool:
+def rows_forward_densely(model, batch_size: int, *, row_width: int | None = None) -> bool:
     """:func:`uses_dense_rows` on the attention backend the model's config holds."""
     config = getattr(model, "config", None)
-    return uses_dense_rows(config, effective_attn_implementation(config), batch_size)
+    return uses_dense_rows(config, effective_attn_implementation(config), batch_size, row_width=row_width)
 
 
 def _completion_term_rows(
@@ -202,6 +209,9 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
     # Set by a trainer whose train-mode rows reach the backbone as flattened micro-batches (a packed varlen call per
     # call of the scorer) instead of one call per row.
     _packs_microbatches = False
+    # Set by a trainer whose scorer takes a padded batch whole where a position-scaled tower's positions all stay under
+    # the scale's start (:func:`uses_dense_rows`). Off, such a tower forwards each row alone.
+    _scores_rows_under_scale_start = False
     _full_logits_bytes_per_logit = FULL_LOGITS_BYTES_PER_LOGIT
     # Armed by :meth:`_scoring_with_completion_term` around one loss forward.
     _armed_completion_term: CompletionTerm | None = None
@@ -378,7 +388,9 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
                 unwrapped_model, input_ids, attention_mask, logits_to_keep, compute_entropy, head
             )
             return logps, entropies, None
-        dense = rows_forward_densely(unwrapped_model, batch_size)
+        dense = rows_forward_densely(
+            unwrapped_model, batch_size, row_width=input_ids.size(1) if self._scores_rows_under_scale_start else None
+        )
         spans, completions = self._row_spans_for(attention_mask, logits_to_keep) if dense else ([], [])
         term = self._armed_completion_term
         all_logps, all_entropies, term_values = [], [], []

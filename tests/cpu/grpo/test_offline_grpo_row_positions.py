@@ -14,10 +14,12 @@ from halo.configs.grpo_offline import OfflineGRPOConfig
 from halo.data.collators.offline_grpo import OfflineGRPODataCollatorWithPadding
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.models.moe.family_specs import attention_reads_row_positions
-from halo.trainers.grpo.logprob_scoring import LogprobScoringMixin, rows_forward_densely
+from halo.trainers.grpo.logprob_scoring import LogprobScoringMixin, rows_forward_densely, uses_dense_rows
 from halo.trainers.grpo.offline import trainer as offline_module
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
 from tests.common.offline_grpo import (
+    MISTRAL4_SCALE_STEP,
+    MISTRAL4_STEPPED_ROPE,
     ROW_POSITION_FAMILIES,
     make_offline_tokenizer,
     mixed_length_groups,
@@ -31,6 +33,12 @@ _COMPLETIONS = (8, 4)
 
 class _Scorer(LogprobScoringMixin):
     temperature = 1.0
+
+
+class _OfflineScorer(_Scorer):
+    """The scorer as the offline trainer sets it up: a batch under a position-scaled tower's scale start goes whole."""
+
+    _scores_rows_under_scale_start = True
 
 
 def _model(family, overrides, attn):
@@ -80,6 +88,90 @@ def test_a_left_padded_row_scores_as_it_does_alone(name):
             assert worst < 1e-4, f"row {row} moved by {worst} against itself alone"
 
 
+def test_a_batch_under_the_scale_start_scores_in_one_forward_as_each_row_alone():
+    """Mistral 4's query scale is 1 below ``original_max_position_embeddings``, so left padding moves nothing:
+    the batch goes through the backbone once and every row still scores as it does alone."""
+    family, _overrides, prompts, attn = ROW_POSITION_FAMILIES["mistral4"]
+    overrides = {"rope_parameters": {**MISTRAL4_STEPPED_ROPE, "original_max_position_embeddings": 4096}}
+    model = _model(family, overrides, attn)
+    documents = _documents(model, prompts)
+    features = [
+        {
+            "prompt_input_ids": document[:prompt],
+            "completion_input_ids": document[prompt:],
+            "group_id": 0,
+            "group_size": 2,
+            "advantage": 1.0,
+        }
+        for document, prompt in zip(documents, prompts, strict=True)
+    ]
+    batch = OfflineGRPODataCollatorWithPadding(pad_token_id=0)(features)
+    ids, mask, keep, _ = OfflineGRPOTrainer._joined_rows(batch)
+    assert ids.size(1) < 4096
+    assert mask.eq(0).any(), "the premise: the shorter row is padded"
+    batch_sizes: list[int] = []
+    model.base_model.register_forward_pre_hook(
+        lambda _module, _args, kwargs: batch_sizes.append(kwargs["input_ids"].size(0)), with_kwargs=True
+    )
+    with torch.no_grad():
+        logps, _, _ = _OfflineScorer()._chunked_logps_impl(model, ids, mask, keep, 2, False)
+        assert batch_sizes == [2], "both rows go through one forward"
+        for row, (document, completion) in enumerate(zip(documents, _COMPLETIONS, strict=True)):
+            worst = (logps[row, :completion] - _alone(model, document, completion)).abs().max()
+            assert worst < 1e-4, f"row {row} moved by {worst} against itself alone"
+
+
+def test_a_batch_over_the_scale_start_still_forwards_each_row_alone():
+    family, overrides, prompts, attn = ROW_POSITION_FAMILIES["mistral4"]
+    model = _model(family, overrides, attn)
+    documents = _documents(model, prompts)
+    features = [
+        {
+            "prompt_input_ids": document[:prompt],
+            "completion_input_ids": document[prompt:],
+            "group_id": 0,
+            "group_size": 2,
+            "advantage": 1.0,
+        }
+        for document, prompt in zip(documents, prompts, strict=True)
+    ]
+    batch = OfflineGRPODataCollatorWithPadding(pad_token_id=0)(features)
+    ids, mask, keep, _ = OfflineGRPOTrainer._joined_rows(batch)
+    assert ids.size(1) > MISTRAL4_SCALE_STEP, "the premise: the padded width passes the scale start"
+    batch_sizes: list[int] = []
+    model.base_model.register_forward_pre_hook(
+        lambda _module, _args, kwargs: batch_sizes.append(kwargs["input_ids"].size(0)), with_kwargs=True
+    )
+    with torch.no_grad():
+        _OfflineScorer()._chunked_logps_impl(model, ids, mask, keep, 2, False)
+    assert batch_sizes == [1, 1]
+
+
+@pytest.mark.parametrize(
+    ("batch_size", "attn", "row_width", "dense"),
+    [
+        (4, "sdpa", MISTRAL4_SCALE_STEP, False),
+        (4, "sdpa", MISTRAL4_SCALE_STEP + 1, True),
+        (4, "sdpa", None, True),
+        (1, "sdpa", 8, True),
+        (4, "flash_attention_4", 8, True),
+    ],
+    ids=["at_the_start", "past_the_start", "no_width", "batch_one", "fa4"],
+)
+def test_a_llama_4_tower_goes_whole_only_while_its_width_stays_at_or_under_the_scale_start(
+    batch_size, attn, row_width, dense
+):
+    family, overrides, _prompts, _attn = ROW_POSITION_FAMILIES["mistral4"]
+    config = _model(family, overrides, attn).config
+    assert uses_dense_rows(config, attn, batch_size, row_width=row_width) is dense
+
+
+def test_a_family_that_reads_the_row_index_forwards_rows_alone_at_any_width():
+    family, overrides, _prompts, attn = ROW_POSITION_FAMILIES["deepseek_v4"]
+    config = _model(family, overrides, attn).config
+    assert uses_dense_rows(config, attn, 4, row_width=1) is True
+
+
 def test_a_relative_attention_keeps_the_padded_path_at_batch_two():
     model = tiny_family_model(TINY_DENSE_FAMILIES["qwen3"])
     model.config._attn_implementation = "sdpa"
@@ -92,19 +184,22 @@ def test_a_relative_attention_keeps_the_padded_path_at_batch_two():
 @pytest.mark.parametrize("name", list(ROW_POSITION_FAMILIES))
 def test_a_full_run_forwards_every_row_alone_with_no_flag_set(tmp_path, name, kl_beta):
     """The trainer as a user runs it, ``use_chunked_grpo_logprobs`` unset at batch 2, its run-start reference sweep and
-    its training steps both: no forward of the backbone may hold a pad or a second row."""
+    its training steps both: a forward wider than the family's scale start holds no pad and no second row. Only a
+    llama-4 tower may batch, and only while the padded width stays at or under its scale start; DeepSeek-V4 reads the
+    row index itself, so every one of its forwards is a lone row."""
     family, overrides, _prompts, attn = ROW_POSITION_FAMILIES[name]
     tokenizer = make_offline_tokenizer()
     torch.manual_seed(0)
     model = tiny_family_model(family, tokenizer, overrides=overrides).float()
     model.config._attn_implementation = attn
-    forwards: list[tuple[int, bool, bool]] = []
+    forwards: list[tuple[int, bool, bool, int]] = []
     model.base_model.register_forward_pre_hook(
         lambda _module, _args, kwargs: forwards.append(
             (
                 kwargs["input_ids"].size(0),
                 kwargs.get("attention_mask") is None,
                 bool((kwargs["input_ids"][0] == tokenizer.pad_token_id).any()),
+                kwargs["input_ids"].size(1),
             )
         ),
         with_kwargs=True,
@@ -135,8 +230,10 @@ def test_a_full_run_forwards_every_row_alone_with_no_flag_set(tmp_path, name, kl
     )
     result = trainer.train()
     assert result.global_step == 2 and torch.isfinite(torch.tensor(result.training_loss))
-    assert len(forwards) >= 2 * args.per_device_train_batch_size
-    assert forwards == [(1, True, False)] * len(forwards), forwards
+    scale_start = 0 if name == "deepseek_v4" else MISTRAL4_SCALE_STEP
+    assert len(forwards) >= 2
+    for rows, unmasked, padded, width in forwards:
+        assert (rows, unmasked, padded) == (1, True, False) or width <= scale_start, forwards
 
 
 class _StopAtTheScorerChoice(Exception):
