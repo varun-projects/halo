@@ -2,13 +2,14 @@
 
 import msgspec
 
-HALO_VERSION = "1.3.0"
+HALO_VERSION = "1.3.1"
+HF_REGISTRY = "cr.hf.co"
 ECR_PUBLIC_REGISTRY = "public.ecr.aws"
 ECR_PUBLIC_REPOSITORY = "whitecircle/halo"
 LOCAL_IMAGE_REPOSITORY = "halo"
 
 VLLM_VERSION = "0.32.0"
-VLLM_INKLING2_VERSION = "0.1.dev25249"
+VLLM_INKLING2_VERSION = "0.34.0rc1.dev1133"
 SGLANG_VERSION = "0.5.22"
 
 QUARANTINE_DAYS = 60
@@ -23,7 +24,7 @@ class ReleaseCatalog(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_f
     """Immutable release and image-tag coordinates shipped with this package build."""
 
     halo_version: str = HALO_VERSION
-    registry: str = ECR_PUBLIC_REGISTRY
+    registry: str = HF_REGISTRY
     repository: str = ECR_PUBLIC_REPOSITORY
     local_repository: str = LOCAL_IMAGE_REPOSITORY
     vllm_version: str = VLLM_VERSION
